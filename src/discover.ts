@@ -1,7 +1,8 @@
+import type { Dirent } from "node:fs";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
 import * as core from "@actions/core";
-import * as glob from "@actions/glob";
 
 import type { Runtime } from "./types";
 
@@ -34,6 +35,15 @@ function shouldSkipEntry(entryPath: string): boolean {
   return entryPath.split(path.sep).some((seg) => seg === "node_modules");
 }
 
+async function isFile(entry: Dirent, entryPath: string): Promise<boolean> {
+  if (!entry.isSymbolicLink()) return entry.isFile();
+  try {
+    return (await fs.stat(entryPath)).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Resolve `experiment_path` into a list of scripts. Handles three input
  * shapes with a single glob call — no stat-based branching:
@@ -49,11 +59,19 @@ function shouldSkipEntry(entryPath: string): boolean {
  */
 export async function discoverScripts(inputPath: string): Promise<DiscoveredScript[]> {
   const absPath = path.isAbsolute(inputPath) ? inputPath : path.resolve(inputPath);
-  const pattern = [absPath, ...SUPPORTED_EXTS.map((ext) => `${absPath}/**/*${ext}`)].join("\n");
-  core.debug(`discoverScripts: input=${inputPath} pattern=\n${pattern}`);
+  // Glob patterns use `/` on every platform; `\` would be read as an escape.
+  const globRoot = absPath.split(path.sep).join("/");
+  const patterns = [globRoot, ...SUPPORTED_EXTS.map((ext) => `${globRoot}/**/*${ext}`)];
+  core.debug(`discoverScripts: input=${inputPath} patterns=\n${patterns.join("\n")}`);
 
-  const globber = await glob.create(pattern, { matchDirectories: false });
-  const matches = await globber.glob();
+  const matches: string[] = [];
+  for await (const entry of fs.glob(patterns, {
+    withFileTypes: true,
+    exclude: (dirent: Dirent) => dirent.name === "node_modules",
+  })) {
+    const entryPath = path.join(entry.parentPath, entry.name);
+    if (await isFile(entry, entryPath)) matches.push(entryPath);
+  }
   core.debug(`Glob matched ${matches.length} candidate path(s)`);
 
   const seen = new Set<string>();
